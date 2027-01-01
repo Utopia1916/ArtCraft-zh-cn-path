@@ -2,8 +2,6 @@
   if (window.__ARTCRAFT_ZH_CN__) {
     return;
   }
-  window.__ARTCRAFT_ZH_CN__ = true;
-
   const translations = {
     "Toggle Sidebar": "折叠侧栏",
     "Main navigation": "主导航",
@@ -413,6 +411,32 @@
     "Select": "选择",
     "Select all": "全选",
     "Move": "移动",
+    "My Library": "我的素材库",
+    "Generate AI images": "生成 AI 图像",
+    "Create video from images": "根据图像创建视频",
+    "Generate music and sound effects": "生成音乐和音效",
+    "Image to 3D Object": "图像转 3D 对象",
+    "Convert references into textured assets": "将参考图转换为带纹理的素材",
+    "Image to 3D World": "图像转 3D 世界",
+    "Turn mood boards into explorable worlds": "将灵感板转换为可探索的世界",
+    "Angles": "视角变换",
+    "Generate new camera angles from a single photo": "根据单张照片生成新的相机视角",
+    "Collect references and steer generations from a board": "在灵感板中收集参考素材并引导生成",
+    "3D Stage": "3D 舞台",
+    "Precision control. Great for AI film.": "精确控制，适合 AI 影片创作。",
+    "Change with inpainting": "通过局部重绘修改图像",
+    "Video Frame Extractor": "视频抽帧",
+    "Extract frames from video": "从视频中提取静帧",
+    "Video Watermark Remover": "视频去水印",
+    "Image Watermark Remover": "图像去水印",
+    "Soon": "即将推出",
+    "Remove watermarks from videos": "移除视频中的水印",
+    "Remove watermarks from images": "移除图像中的水印",
+    "Remove backgrounds from images": "移除图像背景",
+    "Video Editor": "视频编辑器",
+    "Edit and assemble videos on a timeline": "在时间线上编辑和编排视频",
+    "Image Editor": "图像编辑器",
+    "Easy edits. Great for graphic design.": "轻松编辑，适合平面设计。",
   };
 
   const normalized = new Map(
@@ -435,7 +459,8 @@
     [/^Model (.+)$/i, "模型 $1"],
     [/^(.+) Video Generation$/i, "$1 视频生成"],
     [/^(\d+) items?$/i, "$1 个项目"],
-    [/^(\d+(?:\.\d+)?)s(?: · (.+))?$/i, "$1 秒$2"],
+    [/^(\d+(?:\.\d+)?)s · (.+)$/i, "$1 秒 · $2"],
+    [/^(\d+(?:\.\d+)?)s$/i, "$1 秒"],
   ];
 
   const ignoredTags = new Set([
@@ -475,8 +500,7 @@
       !element ||
       ignoredTags.has(element.tagName) ||
       element.isContentEditable ||
-      element.closest("[contenteditable='true']") ||
-      element.closest("[data-artcraft-zh-skip]")
+      element.closest("script, style, noscript, textarea, input, code, pre, [contenteditable]:not([contenteditable='false']), [data-artcraft-zh-skip]")
     );
   }
 
@@ -493,6 +517,9 @@
   const attributeNames = ["aria-label", "placeholder", "title", "alt"];
 
   function translateAttributes(element) {
+    if (element.closest("[data-artcraft-zh-skip], [contenteditable]:not([contenteditable='false']), code, pre, script, style")) {
+      return;
+    }
     for (const name of attributeNames) {
       const value = element.getAttribute(name);
       if (!value) {
@@ -504,8 +531,6 @@
       }
     }
   }
-
-  let queued = false;
 
   function translateTree(root = document.body) {
     if (!root) {
@@ -533,17 +558,6 @@
     }
   }
 
-  function scheduleTranslate() {
-    if (queued) {
-      return;
-    }
-    queued = true;
-    queueMicrotask(() => {
-      queued = false;
-      translateTree(document.body);
-    });
-  }
-
   const observer = new MutationObserver((mutations) => {
     for (const mutation of mutations) {
       if (mutation.type === "characterData") {
@@ -569,7 +583,8 @@
       attributes: true,
       attributeFilter: attributeNames,
     });
-    scheduleTranslate();
+    document.documentElement.lang = "zh-CN";
+    window.__ARTCRAFT_ZH_CN__ = true;
   }
 
   if (document.readyState === "loading") {

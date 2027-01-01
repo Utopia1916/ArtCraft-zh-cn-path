@@ -1,197 +1,179 @@
 import fs from "node:fs/promises";
 import process from "node:process";
+import { parseArgs } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
 
-const scriptDirectory = new URL("./", import.meta.url);
-const translationSource = await fs.readFile(
-  new URL("./zh-cn.js", scriptDirectory),
-  "utf8",
-);
+const origins = new Set(["http://tauri.localhost", "https://tauri.localhost"]);
+const requestTimeout = 2500;
 
-const portArgument = process.argv.findIndex((argument) => argument === "--port");
-const port =
-  portArgument >= 0 && process.argv[portArgument + 1]
-    ? Number(process.argv[portArgument + 1])
-    : 9333;
-
-const endpoint = `http://127.0.0.1:${port}/json`;
-let stopping = false;
-
-process.on("SIGINT", () => {
-  stopping = true;
-  process.exit(0);
-});
-process.on("SIGTERM", () => {
-  stopping = true;
-  process.exit(0);
-});
-
-function sleep(milliseconds) {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-function log(message) {
-  console.log(`[${new Date().toISOString()}] ${message}`);
-}
-
-async function findArtCraftTarget() {
-  const response = await fetch(endpoint, { signal: AbortSignal.timeout(2000) });
-  if (!response.ok) {
-    return null;
+function integer(value, name, max) {
+  const number = Number(value);
+  if (!/^\d+$/.test(value ?? "") || !Number.isSafeInteger(number) || number < 1 || number > max) {
+    throw new Error(`Invalid ${name}: ${value ?? "(missing)"}`);
   }
+  return number;
+}
+
+function isArtCraftPage(target) {
+  return target?.type === "page" && target.title === "ArtCraft" &&
+    URL.canParse(target.url) && origins.has(new URL(target.url).origin);
+}
+
+async function findTarget(port) {
+  const host = `127.0.0.1:${port}`;
+  const response = await fetch(`http://${host}/json/list`, {
+    signal: AbortSignal.timeout(requestTimeout),
+    redirect: "error",
+  });
+  if (!response.ok) throw new Error(`WebView2 target list returned HTTP ${response.status}`);
   const targets = await response.json();
-  return (
-    targets
-      .filter(
-        (target) =>
-          target.type === "page" &&
-          target.webSocketDebuggerUrl &&
-          !target.url.startsWith("devtools://") &&
-          !target.url.startsWith("edge://"),
-      )
-      .sort((left, right) => {
-        const leftArtCraft =
-          /artcraft|tauri\.localhost/i.test(`${left.url} ${left.title}`) ? 1 : 0;
-        const rightArtCraft =
-          /artcraft|tauri\.localhost/i.test(`${right.url} ${right.title}`) ? 1 : 0;
-        return rightArtCraft - leftArtCraft;
-      })
-      .find((target) =>
-        /artcraft|tauri\.localhost/i.test(`${target.url} ${target.title}`),
-      ) ?? null
-  );
+  if (!Array.isArray(targets)) throw new Error("Invalid WebView2 target list");
+  const target = targets.find(isArtCraftPage);
+  if (!target) throw new Error("ArtCraft local page not found");
+  const address = new URL(target.webSocketDebuggerUrl);
+  if (address.protocol !== "ws:" || address.host !== host || address.username ||
+      address.password || address.search || address.hash || !/^\/devtools\/page\/[A-Za-z0-9_-]+$/.test(address.pathname)) {
+    throw new Error("ArtCraft WebView2 returned an invalid local WebSocket address");
+  }
+  return address.href;
 }
 
-async function connectToArtCraft() {
-  while (!stopping) {
-    try {
-      const target = await findArtCraftTarget();
-      if (target) {
-        return target;
-      }
-    } catch {
-      // ArtCraft is still starting.
-    }
-    await sleep(350);
-  }
-  return null;
-}
-
-while (!stopping) {
-  const target = await connectToArtCraft();
-  if (!target) {
-    break;
-  }
-
-  const socket = new WebSocket(target.webSocketDebuggerUrl);
-  let nextId = 1;
+function openSession(address) {
+  const socket = new WebSocket(address);
+  const requests = new Map();
+  let nextId = 0;
   let closed = false;
-  const pending = new Map();
-  let injectTimer = null;
+  let failOpen;
+  const opened = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => disconnect(new Error("WebView2 connection timed out")), requestTimeout);
+    failOpen = (error) => {
+      clearTimeout(timer);
+      reject(error);
+    };
+    socket.addEventListener("open", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
 
+  function disconnect(error = new Error("WebView2 connection closed")) {
+    if (closed) return;
+    closed = true;
+    failOpen(error);
+    for (const request of requests.values()) {
+      clearTimeout(request.timer);
+      request.reject(error);
+    }
+    requests.clear();
+    socket.close();
+  }
+
+  socket.addEventListener("error", () => disconnect(new Error("WebView2 WebSocket failed")));
+  socket.addEventListener("close", () => disconnect());
   socket.addEventListener("message", (event) => {
-    const message = JSON.parse(event.data);
-    if (message.id) {
-      const request = pending.get(message.id);
-      if (!request) {
-        return;
-      }
-      pending.delete(message.id);
-      if (message.error) {
-        request.reject(new Error(JSON.stringify(message.error)));
-      } else {
-        request.resolve(message.result);
-      }
+    let message;
+    try {
+      message = JSON.parse(event.data);
+    } catch {
+      disconnect(new Error("Invalid message from WebView2"));
       return;
     }
-
-    if (
-      message.method === "Page.loadEventFired" ||
-      message.method === "Page.frameNavigated"
-    ) {
-      clearTimeout(injectTimer);
-      injectTimer = setTimeout(() => {
-        inject().catch((error) => log(`Injection after navigation failed: ${error}`));
-      }, 250);
-    }
+    const request = requests.get(message?.id);
+    if (!request) return;
+    requests.delete(message.id);
+    clearTimeout(request.timer);
+    if (message.error) request.reject(new Error(message.error.message));
+    else request.resolve(message.result);
   });
-
-  socket.addEventListener("close", () => {
-    closed = true;
-    clearTimeout(injectTimer);
-  });
-
-  await new Promise((resolve, reject) => {
-    socket.addEventListener("open", resolve, { once: true });
-    socket.addEventListener("error", reject, { once: true });
-  });
-
-  function send(method, params = {}) {
-    if (closed) {
-      return Promise.reject(new Error("Debugger connection is closed"));
-    }
-    const id = nextId++;
-    socket.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-    });
-  }
 
   async function evaluate(expression) {
-    const result = await send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (result.exceptionDetails) {
-      throw new Error(JSON.stringify(result.exceptionDetails));
-    }
-    return result.result.value;
-  }
-
-  async function inject() {
-    if (closed) {
-      return;
-    }
-    try {
-      await evaluate(translationSource);
-      log(`Chinese interface applied to ${target.url}`);
-    } catch (error) {
-      log(`Injection will retry: ${error}`);
-    }
-  }
-
-  try {
-    await send("Page.enable");
-    await send("Runtime.enable");
-    await send("Page.addScriptToEvaluateOnNewDocument", {
-      source: translationSource,
-    });
-    await inject();
-  } catch (error) {
-    log(`Debugger setup failed: ${error}`);
-  }
-
-  while (!closed && !stopping) {
-    await sleep(1500);
-    if (closed) {
-      break;
-    }
-    try {
-      const applied = await evaluate(
-        "Boolean(window.__ARTCRAFT_ZH_CN__ && document.body)",
-      );
-      if (!applied) {
-        await inject();
+    await opened;
+    if (closed) throw new Error("WebView2 connection closed");
+    const id = ++nextId;
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => disconnect(new Error("WebView2 evaluation timed out")), requestTimeout);
+      requests.set(id, { resolve, reject, timer });
+      try {
+        socket.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
+      } catch (error) {
+        disconnect(error);
       }
-    } catch {
-      // Navigation can briefly invalidate the execution context.
+    });
+    if (result?.exceptionDetails) {
+      throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     }
+    return result?.result?.value;
   }
 
-  socket.close();
-  if (!stopping) {
-    await sleep(500);
+  return { evaluate, disconnect };
+}
+
+async function main() {
+  const { values } = parseArgs({ options: {
+    port: { type: "string" },
+    "parent-pid": { type: "string" },
+    "ready-file": { type: "string" },
+    "startup-timeout": { type: "string", default: "30" },
+  } });
+  const port = integer(values.port, "--port", 65535);
+  const parentPid = values["parent-pid"] && integer(values["parent-pid"], "--parent-pid", 0x7fffffff);
+  const startupTime = integer(values["startup-timeout"], "--startup-timeout", 600) * 1000;
+  const source = await fs.readFile(new URL("./zh-cn.js", import.meta.url), "utf8");
+  const isLocalDocument = `${JSON.stringify([...origins])}.includes(location.origin) && window === top && Boolean(document.body) && document.readyState !== "loading"`;
+  const statusExpression = `${isLocalDocument} ? Number(window.__ARTCRAFT_ZH_CN__ === true) : -1`;
+  const applyExpression = `(() => {
+    if (!(${isLocalDocument})) return false;
+    ${source}\n    return window.__ARTCRAFT_ZH_CN__ === true;
+  })()`;
+
+  let session;
+  let stopping = false;
+  function stop() {
+    stopping = true;
+    session?.disconnect();
+  }
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+
+  let ready = false;
+  let lastError = "ArtCraft page is still loading";
+  let deadline = performance.now() + startupTime;
+  try {
+    while (!stopping) {
+      if (parentPid) {
+        try { process.kill(parentPid, 0); }
+        catch (error) { if (error.code === "ESRCH") break; else throw error; }
+      }
+      let applied = false;
+      try {
+        session ??= openSession(await findTarget(port));
+        const status = await session.evaluate(statusExpression);
+        applied = status === 1 || (status === 0 && await session.evaluate(applyExpression));
+        if (!applied) lastError = "ArtCraft page is loading or has navigated away";
+      } catch (error) {
+        session?.disconnect();
+        session = undefined;
+        lastError = error.message;
+      }
+      if (stopping) break;
+      if (applied) {
+        deadline = performance.now() + startupTime;
+        if (!ready) {
+          if (values["ready-file"]) await fs.writeFile(values["ready-file"], "ready\n", { flag: "wx" });
+          ready = true;
+          console.log("ARTCRAFT_ZH_READY");
+        }
+      } else if (performance.now() >= deadline) {
+        throw new Error(`ArtCraft localization timed out: ${lastError}`);
+      }
+      await sleep(ready && applied ? 750 : 350);
+    }
+  } finally {
+    session?.disconnect();
   }
 }
 
-log("Translator stopped");
+main().catch((error) => {
+  console.error(`[ArtCraft 中文补丁] ${error.message}`);
+  process.exitCode = 1;
+});
